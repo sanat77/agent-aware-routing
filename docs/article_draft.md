@@ -82,7 +82,7 @@ The two llama.cpp servers and both gateways run on the same Mac. The router and 
 | KV cache | Q8_0 K and V cache |
 | Runtime | llama.cpp build b11669-620d2225c, Metal |
 | Prompt cache | llama.cpp --cache-ram budget of 2,048 MiB per server, enabled in all three setups |
-| Session snapshots | llama.cpp --slot-save-path; S3 save budget of 4,000 MB per server |
+| Session snapshots | llama.cpp --slot-save-path; S3 save budget of 4,000 MiB per server |
 | Router | llm-router commit c1345f71; prefix-aware chunk size 32, minimum match 2 chunks |
 | Router saturation | Two in-flight requests per worker before spill/fallback |
 
@@ -146,7 +146,7 @@ When a request arrives, the manager first reuses the session's current slot if i
 
 If the incoming session has a saved snapshot, the gateway restores it into the selected slot. On session completion, the gateway erases an idle resident slot and deletes any saved snapshot for that session.
 
-Save, restore, and erase use llama.cpp's slot endpoints: POST /slots/{id}?action=save, restore, or erase. Saved files are stored under the server's configured slot-save directory. The gateway caps saved snapshots at 4,000 MB per server and deletes the oldest saved files when the budget is exceeded [4].
+Save, restore, and erase use llama.cpp's slot endpoints: POST /slots/{id}?action=save, restore, or erase. Saved files are stored under the server's configured slot-save directory. The gateway caps saved snapshots at 4,000 MiB per server and deletes the oldest saved files when the budget is exceeded [4].
 
 **This is slot-level save/restore, not block-level KV management.** The policy preserves a serialized slot prompt cache on local storage. It does not move individual KV blocks between workers, implement a shared cache tier, or prefetch cache blocks before a request arrives. The KV tensors remain owned by the llama.cpp runtime.
 
@@ -233,7 +233,7 @@ S3 improved some cache-retention measurements:
 
 An avoidable live-session eviction is counted when an unfinished session's slot is reused while an idle slot still contains a Finished session's cache. The finished-session prompt-token count is a slot-accounting metric, not a direct measurement of memory bytes.
 
-The policy incurred real work to achieve these changes. In replay, S3 performed 272 saves and 226 restores. Mean save time was 361 ms and mean restore time was 249 ms. A further 283 requests entered the gateway slot-wait path, accumulating 9,873 seconds of wait time across the run. The mean Rust routing-decision time was about 1.05 ms in S3, versus less than 1 microsecond in S2.
+The policy incurred real work to achieve these changes. In replay, S3 attempted 300 saves: 272 succeeded and 28 failed. It completed 226 restores, with no restore failures. Mean successful save time was 361 ms and mean restore time was 249 ms. A further 283 requests entered the gateway slot-wait path, accumulating 9,873 seconds of wait time across the run. The mean Rust routing-decision time was about 1.05 ms in S3, versus less than 1 microsecond in S2.
 
 The per-workload results explain the aggregate regression:
 
