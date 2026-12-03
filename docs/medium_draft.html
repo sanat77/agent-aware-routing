@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Does Session-Aware KV-Cache Management Improve Agentic Inference?</title>
+</head>
+<body>
+
+<h1>Does Session-Aware KV-Cache Management Improve Agentic Inference?</h1>
+
+<p><em>A single-Mac evaluation of prefix-aware routing and lifecycle-driven slot save/restore.</em></p>
+
+<h2>Executive summary</h2>
+
+<p>Agentic coding workloads repeatedly send growing conversation histories to an inference server. Reusing KV state for a matching prompt prefix can reduce prefill work, but the benefit depends on which worker receives the request and whether that worker still holds reusable state.</p>
+
+<p>This experiment compares three serving configurations on one Apple M1 MacBook Pro:</p>
+
+<ul>
+<li><strong>S1 — Round-robin:</strong> requests are distributed across two llama.cpp servers without considering prefix locality.</li>
+<li><strong>S2 — Prefix-aware routing:</strong> a third-party router selects a server using prompt-prefix overlap, with load-based fallback.</li>
+<li><strong>S3 — Prefix-aware plus session-aware slot management:</strong> the same router as S2, with a Rust gateway that tracks agent lifecycle events and saves/restores llama.cpp slot state.</li>
+</ul>
+
+<p><strong>The main findings are:</strong></p>
+
+<ol>
+<li><strong>Prefix-aware routing improved controlled replay results.</strong> Across 100 paired session traces, S2 reduced mean replay-session duration by 15.9% and mean TTFT by 32.7% versus S1. The eligible-request cache-hit rate increased from 80.4% to 98.6%.</li>
+<li><strong>The session-aware layer did not improve aggregate performance in this configuration.</strong> S3 was 3.6% slower than S2 in controlled replay. It improved cache retention across tool waits from 99.1% to 100%, but snapshot and queueing costs outweighed that marginal gain.</li>
+<li><strong>The S3 regression was concentrated in the bursty workload.</strong> With eight concurrent agents competing for four slots, S3 recomputed 33% more prompt tokens than S2.</li>
+<li><strong>The result is specific to a constrained test environment.</strong> Two server processes shared one Mac GPU, the model was a quantized 4B model, and the reported runs covered 100 of the 1,000 episodes in the manifest. This is not a production-cluster performance result.</li>
+</ol>
+
+<p>The experiment supports prefix-aware placement for this workload. It does not show that lifecycle-aware retention is generally ineffective; it shows that this implementation did not pay for itself under the measured conditions.</p>
+
+<p>Code, configuration, the immutable benchmark manifest, generated reports, and run artifacts are in the <a href="https://github.com/sanat77/agent-aware-routing/tree/session-cache">project repository</a>.</p>
+
+<hr>
+
+<h2>1. Problem and scope</h2>
+
+<p>A coding-agent harness owns the conversation and tool workflow. It sends a model request, executes a tool, appends the tool result to the conversation, and sends another model request. In this implementation, each request contains the accumulated conversation history.</p>
+
+<p>For a transformer inference runtime, processing the prompt is the <strong>prefill</strong> phase. During prefill, the runtime computes attention keys and values and stores them in the <strong>KV cache</strong>. On a later request, the runtime can reuse cached state for a matching prefix and prefill only the uncached portion.</p>
+
+<p>The KV cache is not the agent's durable conversation store. The harness still owns the messages and sends them with each request. The cache is reusable inference state that avoids repeating some of the computation for those messages.</p>
+
+<p>Two separate scheduling decisions affect reuse:</p>
+
+<ol>
+<li><strong>Worker selection:</strong> which inference server should receive the request? A cache-blind policy can send a session to a server that does not hold its prefix. Prefix-aware routing tries to select a worker with a useful matching prefix while accounting for load.</li>
+<li><strong>Slot and cache retention:</strong> once a request reaches a worker, which local slot should serve it, and what should happen to the cache when the agent pauses or finishes? A worker may evict an idle session's cache to serve another request. It may also retain cache state for a session that has already finished.</li>
+</ol>
+
+<p>This experiment isolates those decisions in stages. S1 and S2 compare worker-selection policies. S2 and S3 use the same worker router and compare the default llama.cpp slot behavior with a session-aware manager in the gateway.</p>
+
+<p><strong>The question is:</strong></p>
+
+<p><em>When prefix-aware routing is already in place, does giving the serving layer agent-session lifecycle information improve cache retention enough to reduce end-to-end latency?</em></p>
+
+<h3>Relationship to existing work</h3>
+
+<p>The design is motivated by NVIDIA's work on agentic inference, which describes the roles of the harness, orchestrator, router, and inference runtime, including agent hints, KV-aware routing, cache retention, and prefetch [<a href="#ref1">1</a>]. NVIDIA's Dynamo documentation describes KV-aware worker selection based on cache overlap and projected load [<a href="#ref2">2</a>].</p>
+
+<p>S2 does <strong>not</strong> use NVIDIA Dynamo. It uses the open-source <a href="https://github.com/zxuhan/llm-router">llm-router</a>, pinned to commit <a href="https://github.com/zxuhan/llm-router/commit/c1345f71ad83d018faefdb4bf3e9c99182d9936a">c1345f71</a>, with its prefix-aware strategy. The comparison is therefore an evaluation of a similar routing principle, not a Dynamo-versus-custom-router benchmark.</p>
+
+<p>The session-keyed save/restore pattern also has direct prior art. <a href="https://github.com/ggml-org/llama.cpp/issues/29678">llama.cpp issue #29678</a>, opened on September 29, 2026 and still open when checked for this revision, requests automatic slot save/restore keyed by a client session ID. It describes the same underlying use case: one agent's slot state is saved when another agent takes the slot, then restored when the first agent returns. This project implements the client/gateway-orchestrated form using llama.cpp's existing slot endpoints. It should be read as an implementation and workload evaluation, not as a claim to have originated session-aware cache retention.</p>
+
+<hr>
+
+<h2>2. Experimental system</h2>
+
+<h3>Request path</h3>
+
+<p>The agent application sends requests through llm-router. The router selects a server; that server's Rust gateway forwards the request to llama.cpp.</p>
+
+<p>The responsibilities are deliberately separated:</p>
+
+<ul>
+<li><strong>LangGraph agent:</strong> owns the task, conversation history, tool calls, and session lifecycle.</li>
+<li><strong>llm-router:</strong> selects one of the two inference-server processes.</li>
+<li><strong>Rust gateway:</strong> records request metrics in every setup. In S3, it also maps session IDs to local slots and manages slot save, restore, and erase operations.</li>
+<li><strong>llama.cpp:</strong> owns model execution and KV tensors. The gateway does not manipulate KV tensors directly; it invokes the runtime's slot endpoints.</li>
+</ul>
+
+<p>The two llama.cpp servers and both gateways run on the same Mac. The router and agent also run locally. There is no inter-machine network path in the reported experiment.</p>
+
+<h3>Hardware and runtime configuration</h3>
+
+<table border="1" cellpadding="8" cellspacing="0">
+<thead>
+<tr><th>Component</th><th>Configuration</th></tr>
+</thead>
+<tbody>
+<tr><td>Host</td><td>Apple M1 MacBook Pro, 16 GB unified memory</td></tr>
+<tr><td>GPU</td><td>Integrated Apple GPU; CPU and GPU share unified memory</td></tr>
+<tr><td>Inference workers</td><td>Two local llama-server processes</td></tr>
+<tr><td>Slots</td><td>Two slots per server; four slots total</td></tr>
+<tr><td>Context</td><td>16,384 context tokens configured per server; runtime reports 8,192 per slot</td></tr>
+<tr><td>Model</td><td>Qwen3-4B-Instruct-2507, Q4_K_M weights</td></tr>
+<tr><td>KV cache</td><td>Q8_0 K and V cache</td></tr>
+<tr><td>Runtime</td><td>llama.cpp build b11669-620d2225c, Metal</td></tr>
+<tr><td>Prompt cache</td><td>llama.cpp --cache-ram budget of 2,048 MiB per server, enabled in all three setups</td></tr>
+<tr><td>Session snapshots</td><td>llama.cpp --slot-save-path; S3 save budget of 4,000 MiB per server</td></tr>
+<tr><td>Router</td><td>llm-router commit c1345f71; prefix-aware chunk size 32, minimum match 2 chunks</td></tr>
+<tr><td>Router saturation</td><td>Two in-flight requests per worker before spill/fallback</td></tr>
+</tbody>
+</table>
+
+<p>The two server processes share the same integrated GPU and unified-memory pool. They are two logical workers for testing routing behavior, not two independent GPU workers. Their results cannot establish multi-GPU scaling or network-aware routing performance.</p>
+
+<p>The 2,048 MiB setting is llama.cpp's prompt-cache RAM budget per server. On this Apple Silicon system, it is not a physically separate host-memory tier from GPU memory: both CPU and GPU use the same unified memory. This cache budget was kept constant across S1, S2, and S3, so its independent contribution was not measured.</p>
+
+<h3>The three configurations</h3>
+
+<table border="1" cellpadding="8" cellspacing="0">
+<thead>
+<tr><th>Setup</th><th>Worker selection</th><th>Slot/cache behavior</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>S1 — Round-robin</strong></td><td>llm-router round-robin</td><td>llama.cpp's default slot and prompt-cache behavior</td></tr>
+<tr><td><strong>S2 — Prefix-aware</strong></td><td>llm-router prefix-aware, with load/saturation fallback</td><td>Same llama.cpp behavior as S1</td></tr>
+<tr><td><strong>S3 — Prefix + session-aware</strong></td><td>Same prefix-aware router as S2</td><td>Rust gateway assigns slots by session state and saves/restores evicted live-session cache</td></tr>
+</tbody>
+</table>
+
+<p>S1 and S2 are not no-cache configurations. Prompt caching and the same llama.cpp RAM-cache budget are enabled in all three setups. This experiment also does not include a fixed hash-based session-affinity baseline. The comparisons reported here are S1 versus S2, and S2 versus S3.</p>
+
+<h3>Prefix-aware router behavior</h3>
+
+<p>The pinned llm-router implementation maintains a per-worker index of recently dispatched prompt prefixes. Its README describes prefix indexing in fixed 32-byte chunks using a compressed radix tree. The router ranks candidates by matching prefix length and in-flight load, then applies a saturation threshold and can spill to another worker [<a href="#ref3">3</a>].</p>
+
+<p>In this experiment, the router uses a chunk size of 32, a minimum match of two chunks, and a saturation threshold of two in-flight requests per worker. The exact router decision is therefore not simply "always choose the longest prefix": load and saturation fallback can override a cache-local choice. S2 and S3 use the same router configuration.</p>
+
+<h3>Workload</h3>
+
+<p>The master manifest contains 1,000 deterministic episodes across 25 fault categories, with 40 variations per category. Each episode gives the agent a bug report and a visible reproduction test; the application also has hidden tests for evaluating the repair.</p>
+
+<p>The reported run contains 100 episodes per setup: 20 episodes in each workload. The five workload patterns are:</p>
+
+<table border="1" cellpadding="8" cellspacing="0">
+<thead>
+<tr><th>Workload</th><th>Concurrent agents</th><th>Tool wait</th><th>Purpose</th></tr>
+</thead>
+<tbody>
+<tr><td>repeated_prefix</td><td>1</td><td>None</td><td>Measure reuse when a session repeatedly sends a growing prefix</td></tr>
+<tr><td>concurrent</td><td>2–8</td><td>About 0.5 s</td><td>Measure competition among concurrent sessions</td></tr>
+<tr><td>tool_wait</td><td>4</td><td>Mean 6.6 s; maximum 25.5 s in this run</td><td>Measure retention across tool execution pauses</td></tr>
+<tr><td>bursty</td><td>8</td><td>About 0.25 s</td><td>Create bursts larger than the four available slots</td></tr>
+<tr><td>unique_prefix</td><td>4</td><td>About 0.5 s</td><td>Negative control: unique per-session/per-turn prefixes limit reuse</td></tr>
+</tbody>
+</table>
+
+<p>The unique-prefix workload deliberately changes a header before the system prompt on each turn. This makes the prefix differ across requests and tests whether a routing policy introduces overhead when little reusable prefix state exists.</p>
+
+<p>The S2 end-to-end run generated 1,637 model requests across its 100 episodes. Those requests were also used as the source traces for controlled replay.</p>
+
+<hr>
+
+<h2>3. Session-aware slot management</h2>
+
+<p>S3 adds a session manager to each Rust gateway. The agent sends an <code>x-session-id</code> header with every model request and posts lifecycle events to the gateway:</p>
+
+<ul>
+<li><code>session_start</code></li>
+<li><code>tool_wait_start</code>, including the expected wait duration</li>
+<li><code>tool_wait_end</code></li>
+<li><code>completed</code> or <code>failed</code></li>
+</ul>
+
+<p>The gateway tracks each session as <strong>Active</strong>, <strong>Waiting</strong>, or <strong>Finished</strong>, along with the slot that currently holds its prompt cache and any saved cache file.</p>
+
+<p>When a request arrives, the manager first reuses the session's current slot if it is idle. Otherwise, it selects an idle slot in this order:</p>
+
+<ol>
+<li>Empty slot.</li>
+<li>Slot held by a Finished session; erase it.</li>
+<li>Slot held by a Waiting session; choose the longest-waiting session and save its slot state.</li>
+<li>Least-recently-used slot held by an Active session; save its slot state.</li>
+</ol>
+
+<p>If the incoming session has a saved snapshot, the gateway restores it into the selected slot. On session completion, the gateway erases an idle resident slot and deletes any saved snapshot for that session.</p>
+
+<p>Save, restore, and erase use llama.cpp's slot endpoints: <code>POST /slots/{id}?action=save</code>, <code>restore</code>, or <code>erase</code>. Saved files are stored under the server's configured slot-save directory. The gateway caps saved snapshots at 4,000 MiB per server and deletes the oldest saved files when the budget is exceeded [<a href="#ref4">4</a>].</p>
+
+<p><strong>This is slot-level save/restore, not block-level KV management.</strong> The policy preserves a serialized slot prompt cache on local storage. It does not move individual KV blocks between workers, implement a shared cache tier, or prefetch cache blocks before a request arrives. The KV tensors remain owned by the llama.cpp runtime.</p>
+
+<p>The agent sends the expected tool-wait duration, and the manager records it, but the current victim-selection policy does not use that estimate. It prioritizes the longest time already spent waiting.</p>
+
+<p>The gateway can wait when all slots on the selected worker are busy. llm-router can spill requests to another worker when the selected worker reaches its configured saturation threshold, but each gateway still manages slots only within its own llama-server process. The session manager does not migrate KV state between workers.</p>
+
+<p>Implementation details are in <a href="https://github.com/sanat77/agent-aware-routing/blob/session-cache/gateway/src/sessions.rs">gateway/src/sessions.rs</a> and <a href="https://github.com/sanat77/agent-aware-routing/blob/session-cache/gateway/src/main.rs">gateway/src/main.rs</a>. The cluster configuration is in <a href="https://github.com/sanat77/agent-aware-routing/blob/session-cache/configs/cluster.json">configs/cluster.json</a>.</p>
+
+<hr>
+
+<h2>4. Measurement method</h2>
+
+<p>The experiment has two distinct measurement modes. They answer different questions and should not be combined.</p>
+
+<h3>End-to-end agent runs</h3>
+
+<p>The LangGraph agent actually attempts each repair. It reads files, searches code, runs tests, edits the application, and decides what to do next. These runs measure task success and application-level latency, but model output and tool-call trajectories can differ between configurations.</p>
+
+<h3>Controlled trace replay</h3>
+
+<p>The S2 run records each model request, including the messages, output-token limit, schema, session IDs, parent-session metadata, and time gaps between requests. The replay harness sends those same recorded requests through S1, S2, or S3, preserving the recorded tool-wait and arrival schedule.</p>
+
+<p>Every replay request executes real inference on the local model. The replay is not a mocked model benchmark. However, agent decisions are fixed: the replay does not use newly generated model output to decide what request comes next, and correctness is therefore not measured during replay.</p>
+
+<p>This makes replay the cleaner comparison of serving behavior under the same request stream. The end-to-end runs show whether the results carry over to the live agent workflow.</p>
+
+<h3>Metric definitions</h3>
+
+<p>A few metric names need precise interpretation:</p>
+
+<ul>
+<li><strong>Eligible-request cache-hit rate:</strong> computed over consecutive requests in append-context sessions. A request counts as a hit when at least 50% of its prompt tokens are reported as cached.</li>
+<li><strong>Prefix-cache reuse ratio:</strong> total cached prompt tokens divided by total prompt tokens across the run.</li>
+<li><strong>Retention across tool waits:</strong> the fraction of qualifying tool-wait resumptions that reuse at least 90% of the previous request's prompt tokens. The report includes waits of at least one second.</li>
+<li><strong>Queue wait:</strong> gateway slot-wait time plus an estimate of upstream queue time. llama.cpp b11669 does not expose a direct per-request queue-time metric; upstream queue time is inferred from TTFT after subtracting reported prefill and first-token decode time. Treat this as a diagnostic estimate, not direct engine telemetry.</li>
+<li><strong>TTFT:</strong> measured from gateway request arrival to the first streamed token. It includes chat-template rendering and gateway pre-dispatch work, as well as upstream TTFT.</li>
+<li><strong>KV occupancy:</strong> approximate. The monitor uses prompt-token counts from GET /slots relative to configured context size; the selected runtime build does not expose a direct KV-cell-usage gauge.</li>
+</ul>
+
+<p>Episode-level comparisons are paired by episode ID. The report uses 10,000 bootstrap resamples to compute 95% confidence intervals. These intervals describe variation across the 100 sampled episodes; they do not replace repeated independent runs on the hardware.</p>
+
+<p>The generated tables and analysis are in <a href="https://github.com/sanat77/agent-aware-routing/blob/session-cache/reports/generated/cluster_one_mac_run1_tables.md">reports/generated/cluster_one_mac_run1_tables.md</a>. The immutable manifest is <a href="https://github.com/sanat77/agent-aware-routing/blob/session-cache/manifests/master_manifest.jsonl">manifests/master_manifest.jsonl</a>, and the run artifacts are under <a href="https://github.com/sanat77/agent-aware-routing/tree/session-cache/results/cluster/one_mac/run1">results/cluster/one_mac/run1</a>.</p>
+
+<hr>
+
+<h2>5. Results</h2>
+
+<h3>Controlled trace replay</h3>
+
+<p>The table reports the 100-session replay results. Mean replay-session duration is the time from the first request in a session to its final response, including the recorded inter-request and tool-wait gaps. Mean TTFT is averaged at the episode level.</p>
+
+<table border="1" cellpadding="8" cellspacing="0">
+<thead>
+<tr><th>Metric</th><th>S1: round-robin</th><th>S2: prefix-aware</th><th>S3: prefix + session</th></tr>
+</thead>
+<tbody>
+<tr><td>Mean replay-session duration</td><td>729.1 s</td><td>613.4 s</td><td>635.5 s</td></tr>
+<tr><td>Mean per-episode TTFT</td><td>19,139 ms</td><td>12,883 ms</td><td>13,860 ms</td></tr>
+<tr><td>Total prefill time across 100 sessions</td><td>168.3 s</td><td>127.1 s</td><td>129.3 s</td></tr>
+<tr><td>Recomputed prompt tokens</td><td>2,019,220</td><td>1,484,243</td><td>1,533,911</td></tr>
+<tr><td>Eligible-request cache-hit rate</td><td>80.4%</td><td>98.6%</td><td>98.2%</td></tr>
+<tr><td>Prefix-cache reuse ratio</td><td>58.4%</td><td>69.4%</td><td>68.4%</td></tr>
+<tr><td>Full retention across qualifying tool waits</td><td>66.5%</td><td>99.1%</td><td>100.0%</td></tr>
+<tr><td>Mean queue-wait estimate per request</td><td>9,428 ms</td><td>5,548 ms</td><td>6,286 ms</td></tr>
+</tbody>
+</table>
+
+<p>Paired comparisons give the following results:</p>
+
+<table border="1" cellpadding="8" cellspacing="0">
+<thead>
+<tr><th>Metric</th><th>S2 vs S1</th><th>S3 vs S2</th></tr>
+</thead>
+<tbody>
+<tr><td>Replay-session duration</td><td><strong>−15.9%</strong> [−18.8%, −12.9%]</td><td><strong>+3.6%</strong> [+1.0%, +6.5%]</td></tr>
+<tr><td>Mean TTFT</td><td><strong>−32.7%</strong> [−37.2%, −28.4%]</td><td><strong>+7.6%</strong> [+0.9%, +15.2%]</td></tr>
+<tr><td>Total prefill time</td><td><strong>−24.5%</strong> [−32.0%, −17.9%]</td><td>+1.7% [−3.1%, +7.1%]</td></tr>
+<tr><td>Recomputed prompt tokens</td><td><strong>−26.5%</strong> [−33.6%, −20.7%]</td><td><strong>+3.4%</strong> [+0.6%, +7.3%]</td></tr>
+<tr><td>Mean queue-wait estimate</td><td><strong>−41.5%</strong> [−52.0%, −33.2%]</td><td><strong>+15.1%</strong> [+0.8%, +33.0%]</td></tr>
+</tbody>
+</table>
+
+<p><em>An interval that excludes zero is marked in bold.</em> The S2 improvement over S1 is consistent across the reported latency and cache metrics. S3, by contrast, increases replay-session duration, TTFT, recomputed prompt tokens, and estimated queue wait relative to S2. The prefill-time difference between S3 and S2 is not statistically distinguishable from zero in this sample.</p>
+
+<figure>
+<img src="https://raw.githubusercontent.com/sanat77/agent-aware-routing/session-cache/reports/assets/cluster_one_mac_run1/replay_latency_cdf.png" alt="Replay session latency CDF for S1, S2, and S3" style="max-width:100%">
+<figcaption>Figure 1: Replay session latency CDF. S2 shifts left relative to S1; S3 shifts slightly right relative to S2.</figcaption>
+</figure>
+
+<h3>Where S3 helped — and where it did not</h3>
+
+<p>S3 improved some cache-retention measurements:</p>
+
+<table border="1" cellpadding="8" cellspacing="0">
+<thead>
+<tr><th>Replay cache metric</th><th>S2</th><th>S3</th></tr>
+</thead>
+<tbody>
+<tr><td>Tool-wait resumptions meeting the 90% retention threshold</td><td>216/218 (99.1%)</td><td>218/218 (100%)</td></tr>
+<tr><td>Mean resumption TTFT after a tool wait</td><td>4.055 s</td><td>3.725 s</td></tr>
+<tr><td>Mean prompt tokens resident in finished-session slots (sum across workers)</td><td>6,055</td><td>371</td></tr>
+<tr><td>Avoidable live-session evictions</td><td>20</td><td>0</td></tr>
+</tbody>
+</table>
+
+<p>An avoidable live-session eviction is counted when an unfinished session's slot is reused while an idle slot still contains a Finished session's cache. The finished-session prompt-token count is a slot-accounting metric, not a direct measurement of memory bytes.</p>
+
+<p>The policy incurred real work to achieve these changes. In replay, S3 attempted 300 saves: 272 succeeded and 28 failed. It completed 226 restores, with no restore failures. Mean successful save time was 361 ms and mean restore time was 249 ms. A further 283 requests entered the gateway slot-wait path, accumulating 9,873 seconds of wait time across the run. The mean Rust routing-decision time was about 1.05 ms in S3, versus less than 1 microsecond in S2.</p>
+
+<p>The per-workload results explain the aggregate regression:</p>
+
+<table border="1" cellpadding="8" cellspacing="0">
+<thead>
+<tr><th>Workload</th><th>S2 mean session duration</th><th>S3 mean session duration</th><th>S3 vs S2</th></tr>
+</thead>
+<tbody>
+<tr><td>repeated_prefix</td><td>138.1 s</td><td>138.9 s</td><td>+0.6%</td></tr>
+<tr><td>concurrent</td><td>438.3 s</td><td>447.3 s</td><td>+2.1%</td></tr>
+<tr><td>tool_wait</td><td>496.3 s</td><td>489.5 s</td><td>−1.4%</td></tr>
+<tr><td>bursty</td><td>990.4 s</td><td>1,101 s</td><td><strong>+11.2%</strong></td></tr>
+<tr><td>unique_prefix</td><td>1,004 s</td><td>1,001 s</td><td>−0.3%</td></tr>
+</tbody>
+</table>
+
+<p>The tool-wait workload is the case S3 was designed to improve, and S3 was slightly faster there. The bursty workload is the main source of the aggregate penalty: S3 recomputed 165,337 prompt tokens, compared with 124,528 for S2, an increase of about 33%. It also had higher mean queue wait in that workload.</p>
+
+<figure>
+<img src="https://raw.githubusercontent.com/sanat77/agent-aware-routing/session-cache/reports/assets/cluster_one_mac_run1/replay_workload_bars.png" alt="Per-workload mean session duration comparison" style="max-width:100%">
+<figcaption>Figure 2: Per-workload comparison. The bursty workload accounts for most of S3's aggregate regression.</figcaption>
+</figure>
+
+<p>The likely explanation is a combination of synchronous slot operations and contention. Save/restore happens before the request it serves, and the gateway waits when no slot is available on the selected worker. Under a burst, those costs are paid while sessions compete for a small number of slots. The results are consistent with this explanation, although this experiment does not isolate each cost with a separate ablation.</p>
+
+<figure>
+<img src="https://raw.githubusercontent.com/sanat77/agent-aware-routing/session-cache/reports/assets/cluster_one_mac_run1/replay_cache.png" alt="Cache retention metrics across S1, S2, and S3" style="max-width:100%">
+<figcaption>Figure 3: Cache retention metrics. S3 achieves perfect retention across tool waits and minimal finished-session residency.</figcaption>
+</figure>
+
+<h3>End-to-end agent runs</h3>
+
+<p>The agent also ran the repository-repair tasks directly under each setup. Task success was 38% for S1, 30% for S2, and 29% for S3. The paired end-to-end latency comparison showed S2 9.2% faster than S1, while S3 was 11.2% slower than S2. Mean TTFT moved in the same direction: −29.0% for S2 versus S1, and +24.3% for S3 versus S2.</p>
+
+<p>The task-success confidence intervals did not establish a statistically significant difference between the configurations. However, success rates of 29–38% are low. These runs are useful as an end-to-end serving check, but they are not evidence that the agent is a strong software-repair system, nor do they establish that serving changes leave task correctness unchanged. The controlled replay remains the primary evidence for the routing comparison.</p>
+
+<hr>
+
+<h2>6. Interpretation</h2>
+
+<p>The results support three conclusions.</p>
+
+<p><strong>First, worker placement is the dominant optimization in this test.</strong> Round-robin routing frequently sends a request to a worker with less reusable prefix state. Prefix-aware routing improves locality and reduces repeated prefill. That is the source of the clearest measured gain.</p>
+
+<p><strong>Second, session lifecycle signals improve cache bookkeeping, but that does not automatically improve latency.</strong> S3 removes finished-session state more aggressively and slightly improves retention across tool waits. Yet S2 already retains 99.1% of qualifying tool-wait prefixes. There is little remaining headroom for S3 to recover in this workload.</p>
+
+<p><strong>Third, the S3 implementation puts too much work on the request path for the tested pressure profile.</strong> Synchronous save/restore and gateway waiting offset the benefits of better cache retention. The bursty workload exposes this trade-off most clearly.</p>
+
+<p>The presence of the 2 GiB llama.cpp prompt-cache budget on every server is another important condition. It may help preserve useful prompt state outside the active slots. Since the experiment does not disable or vary that budget, it cannot quantify how much of S2's high retention comes from the slot cache versus the RAM prompt cache.</p>
+
+<h3>What this experiment establishes — and what it does not</h3>
+
+<p>It establishes that, for this model, runtime build, workload, and single-Mac topology, prefix-aware routing outperformed round-robin routing, while this session-aware save/restore implementation did not outperform prefix-aware routing alone.</p>
+
+<p>It does <strong>not</strong> establish that session-aware cache management cannot help under higher memory pressure, longer contexts, longer tool waits, or a fleet of independent GPU workers. Nor does it measure cross-worker KV transfer, shared storage, block-level retention, or prefetch. Those are separate mechanisms and should be evaluated separately.</p>
+
+<p>The session-aware behavior also has relevant prior art. NVIDIA's agentic-inference work describes lifecycle-aware cache retention and prefetch at the orchestrator/runtime boundary [<a href="#ref1">1</a>]. llama.cpp issue #29678 proposes moving session-keyed save/restore into the inference server itself [<a href="#ref5">5</a>]. A useful follow-up is to compare this gateway-managed implementation with a native server-side implementation if and when it lands in a runtime build, using the same traces and workload parameters.</p>
+
+<hr>
+
+<h2>7. Next experiments</h2>
+
+<p>The next iteration should test whether there is a workload region where the cache-retention benefit exceeds the save/restore and scheduling cost.</p>
+
+<ol>
+<li><strong>Sweep pressure systematically.</strong> Run 1×, 2×, 4×, and 8× as many active sessions as available slots. Keep the router configuration fixed and measure the point, if any, where S3 crosses over S2.</li>
+<li><strong>Increase tool-wait duration.</strong> Use waits from seconds to minutes and report retention and resumption latency as a function of wait length. Include realistic tool completion distributions rather than a single average.</li>
+<li><strong>Increase context length.</strong> Run longer-lived sessions with 32K–128K prompts where the model and hardware allow it. Recompute cost and snapshot size both change with context, so both must be measured.</li>
+<li><strong>Move snapshot work off the critical path.</strong> Evaluate safe asynchronous save and admission-control designs. The gateway and router should coordinate slot availability rather than allowing avoidable queueing at a worker.</li>
+<li><strong>Use a cost-aware retention score.</strong> Evaluate expected next-use time, prompt size, saved-file size, and restore cost. The current policy records expected tool-wait duration but does not use it in victim selection.</li>
+<li><strong>Add missing baselines.</strong> Include a no-cache control and a simple hash-based session-affinity baseline. They are not part of the S1–S3 comparison reported here.</li>
+<li><strong>Repeat on independent workers.</strong> Use separate machines or GPUs to measure network, server placement, and true worker-level cache locality. Repeat each configuration several times to capture run-to-run hardware variance.</li>
+<li><strong>Compare with upstream runtime support.</strong> Re-run the same traces against a native llama.cpp implementation of session-keyed save/restore if it becomes available in the selected build. This will show whether lifecycle management belongs in the gateway or in the inference server.</li>
+</ol>
+
+<p>The key result to look for is not just a higher cache-hit rate. S3 should reduce end-to-end session latency and TTFT, without introducing enough queueing, snapshot I/O, or fairness regressions to erase the gain.</p>
+
+<hr>
+
+<h2>References</h2>
+
+<ol>
+<li id="ref1">NVIDIA, <a href="https://developer.nvidia.com/blog/full-stack-optimizations-for-agentic-inference-with-nvidia-dynamo/">Full-Stack Optimizations for Agentic Inference with NVIDIA Dynamo</a>, NVIDIA Technical Blog.</li>
+<li id="ref2">NVIDIA Dynamo, <a href="https://docs.nvidia.com/dynamo/v-0-9-1/components/router/router-guide">KV Router guide</a>.</li>
+<li id="ref3"><a href="https://github.com/zxuhan/llm-router">llm-router</a>, pinned in this experiment to commit <a href="https://github.com/zxuhan/llm-router/commit/c1345f71ad83d018faefdb4bf3e9c99182d9936a">c1345f71</a>. The pinned README describes per-worker prefix indexes, 32-byte prefix chunks, load-aware candidate ranking, and saturation spillover.</li>
+<li id="ref4"><a href="https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md">llama.cpp server documentation</a>, including the prompt-cache budget and slot save/restore/erase endpoints. The experiment uses the pinned b11669-620d2225c build.</li>
+<li id="ref5"><a href="https://github.com/ggml-org/llama.cpp/issues/29678">llama.cpp issue #29678: Automatic slot save/restore by client session ID</a>, opened September 29, 2026; open when checked for this revision.</li>
+<li id="ref6"><a href="https://github.com/sanat77/agent-aware-routing/tree/session-cache">Project source, benchmark manifest, reports, and run artifacts</a>.</li>
+</ol>
+
+<hr>
+
+<p><em>All code, configuration, and raw results are available in the <a href="https://github.com/sanat77/agent-aware-routing/tree/session-cache">project repository</a> on GitHub.</em></p>
+
+</body>
+</html>
